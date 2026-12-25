@@ -1,0 +1,116 @@
+name: EPISTEME development
+on:
+  push:
+    branches:
+      - develop
+      - feature/engine
+      - feature/runtime
+      - feature/inspector
+      - feature/laboratory
+      - feature/archive
+      - feature/feedback
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: episteme-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Solaris tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Base installation and regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install .
+          python -m compileall -q src
+          python -c "from solaris.conscience import Conscience; import solaris.web.server"
+          solaris-web --help
+          if [[ -d tests ]]; then
+            python -m unittest discover -s tests -v
+          fi
+          for script in src/solaris/web/static/*.js; do
+            node --check "$script"
+          done
+      - name: Extended engine and integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python -c "import tomllib; import sys; sys.exit('episteme' not in tomllib.load(open('pyproject.toml','rb'))['project'].get('optional-dependencies',{}))"; then
+            python -m pip install '.[episteme]'
+            python -c "from logic_pro.extended import snapshot, assess, Query"
+            python -m unittest discover -s tests -v
+            if [[ -f tests/episteme_inspector/run.mjs ]]; then
+              node tests/episteme_inspector/run.mjs
+            fi
+          fi
+      - name: Require exact candidate and tested integration
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'integration/')
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          test "$(git rev-parse HEAD^2)" = "$HEAD"
+          test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$HEAD^{tree}")"
+          test -s tests/test_episteme_engine.py
+          test -s docs/episteme/acceptance.md
+          python -c "import unittest; assert unittest.defaultTestLoader.discover('tests').countTestCases() > 0"
+          git diff --check "$BASE" "$HEAD"
+          git diff --exit-code "$BASE" "$HEAD" -- .github/workflows tools/episteme_sync.py
+
+  integrate:
+    name: Fast-forward develop
+    needs: verify
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'fopearcano/solaris-ai' &&
+      github.base_ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false &&
+      contains(fromJSON('["integration/j1","integration/j2","integration/j3","integration/candidate"]'), github.head_ref)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Recheck both refs and advance only develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          EXPECTED_BRANCH: ${{ github.head_ref }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=fopearcano/solaris-ai
+          case "$EXPECTED_BRANCH" in
+            integration/j1|integration/j2|integration/j3|integration/candidate) ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/$repo/pulls/$PR" | jq -e --arg repo "$repo" '
+            .state == "open" and (.draft == false) and
+            .base.ref == "develop" and .base.repo.full_name == $repo and
+            .head.repo.full_name == $repo and .head.ref == env.EXPECTED_BRANCH and
+            .head.sha == env.EXPECTED_HEAD and .base.sha == env.EXPECTED_BASE'
+          test "$(gh api "repos/$repo/git/ref/heads/develop" --jq .object.sha)" = "$EXPECTED_BASE"
+          test "$(gh api "repos/$repo/compare/$EXPECTED_BASE...$EXPECTED_HEAD" --jq .status)" = ahead
+          gh api --method PATCH "repos/$repo/git/refs/heads/develop" -f sha="$EXPECTED_HEAD" -F force=false
