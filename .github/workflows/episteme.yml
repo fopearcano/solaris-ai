@@ -69,15 +69,24 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "$BASE"
           test "$(git rev-parse HEAD^2)" = "$HEAD"
           test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$HEAD^{tree}")"
-          if [[ "$GITHUB_HEAD_REF" == "integration/setup" ]]; then
-            test "$(git diff --name-only "$BASE" "$HEAD")" = docs/episteme/README.md
-            test "$(git diff --diff-filter=A --name-only "$BASE" "$HEAD")" = docs/episteme/README.md
-            git diff --check "$BASE" "$HEAD"
-            exit 0
-          fi
           test -s tests/test_episteme_engine.py
           test -s docs/episteme/acceptance.md
-          python -c "import unittest; assert unittest.defaultTestLoader.discover('tests').countTestCases() > 0"
+          python -c "from logic_pro.extended import snapshot, assess, Query"
+          python - <<'PYTEST'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test_episteme_engine.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
+              raise SystemExit("Engine acceptance tests must run with the pinned extra.")
+          PYTEST
+          case "$GITHUB_HEAD_REF" in
+            integration/j2|integration/j3|integration/candidate)
+              test -s tests/episteme_inspector/run.mjs ;;
+          esac
+          case "$GITHUB_HEAD_REF" in
+            integration/j3|integration/candidate)
+              test -s tests/test_episteme_archive.py ;;
+          esac
           git diff --check "$BASE" "$HEAD"
           git diff --exit-code "$BASE" "$HEAD" -- .github/workflows tools/episteme_sync.py
 
@@ -90,7 +99,7 @@ jobs:
       github.base_ref == 'develop' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
-      contains(fromJSON('["integration/setup","integration/j1","integration/j2","integration/j3","integration/candidate"]'), github.head_ref)
+      contains(fromJSON('["integration/j1","integration/j2","integration/j3","integration/candidate"]'), github.head_ref)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -109,7 +118,7 @@ jobs:
           set -euo pipefail
           repo=fopearcano/solaris-ai
           case "$EXPECTED_BRANCH" in
-            integration/setup|integration/j1|integration/j2|integration/j3|integration/candidate) ;;
+            integration/j1|integration/j2|integration/j3|integration/candidate) ;;
             *) exit 1 ;;
           esac
           gh api "repos/$repo/pulls/$PR" | jq -e --arg repo "$repo" '
@@ -118,7 +127,6 @@ jobs:
             .head.repo.full_name == $repo and .head.ref == env.EXPECTED_BRANCH and
             .head.sha == env.EXPECTED_HEAD and .base.sha == env.EXPECTED_BASE'
           case "$EXPECTED_BRANCH" in
-            integration/setup) inputs="" ;;
             integration/j1) inputs="feature/runtime feature/engine" ;;
             integration/j2) inputs="feature/runtime feature/inspector" ;;
             integration/j3) inputs="feature/laboratory feature/archive" ;;
